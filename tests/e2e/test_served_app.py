@@ -1,173 +1,11 @@
-"""The critical flows of FlexMeasures, through the doors its users come in by.
+"""The critical flows of a new FlexMeasures host. See stack.py for what runs, and for the settings needed."""
 
-Nothing is replaced here: the package is built and installed as in the Dockerfile,
-its migrations create the database, gunicorn serves it, a worker process computes the jobs over a real Redis,
-and the tests only use HTTP and the installed ``flexmeasures`` command.
-
-Settings, all required (the tests fail without them, rather than skip themselves):
-
-- FM_E2E_ADMIN_DB_URI: a PostgreSQL server on which a database named ``fm_e2e_<pid>`` may be created and dropped.
-- FM_E2E_REDIS: host:port:password:db of a local Redis, whose database with that number is emptied before the tests.
-- FM_E2E_VENV: a directory to install the built package into.
-"""
-
-import json
-import os
-import shutil
-import socket
-import subprocess
 import time
-import urllib.error
-import urllib.request
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
-import psycopg2
 import pytest
-import redis
 
-REPO = Path(__file__).resolve().parents[2]
-OWNER = ("toy-user@flexmeasures.io", "toy-password")
-OUTSIDER = ("operator@rival-aggregator.example.com", "rival-Pass-8841")
-
-
-def run(cmd, **kwargs):
-    done = subprocess.run(cmd, capture_output=True, text=True, timeout=300, **kwargs)
-    assert (
-        done.returncode == 0
-    ), f"{cmd} failed:\n{done.stdout[-3000:]}\n{done.stderr[-3000:]}"
-    return done.stdout
-
-
-class Stack:
-    """A FlexMeasures host: the installed package, its database, its server and its worker."""
-
-    def __init__(self, home: Path):
-        self.home = home
-        self.venv = Path(os.environ["FM_E2E_VENV"])
-        self.admin_uri = os.environ["FM_E2E_ADMIN_DB_URI"]
-        self.db_name = f"fm_e2e_{os.getpid()}"
-        redis_host, redis_port, redis_password, redis_db = os.environ[
-            "FM_E2E_REDIS"
-        ].split(":")
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
-        self.processes = []
-        self.env = {
-            "PATH": f"{self.venv}/bin:/usr/bin:/bin",
-            "HOME": str(home),
-            "LANG": "C.UTF-8",
-            "OMP_NUM_THREADS": "2",
-            "FLEXMEASURES_ENV": "production",
-            "SECRET_KEY": "e2e-secret-key-of-this-run-only",
-            "SECURITY_TOTP_SECRETS": '{"1": "e2e-totp-secret-of-this-run-only"}',
-            "SQLALCHEMY_DATABASE_URI": f"{self.admin_uri.rsplit('/', 1)[0]}/{self.db_name}",
-            "FLEXMEASURES_REDIS_URL": redis_host,
-            "FLEXMEASURES_REDIS_PORT": redis_port,
-            "FLEXMEASURES_REDIS_PASSWORD": redis_password,
-            "FLEXMEASURES_REDIS_DB_NR": redis_db,
-        }
-
-    def install(self):
-        env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(self.venv)}
-        env.pop("VIRTUAL_ENV", None)
-        sync = ["uv", "sync", "--frozen", "--no-dev", "--no-editable", "--inexact"]
-        run([*sync, "--reinstall-package", "flexmeasures"], cwd=REPO, env=env)
-        run(
-            ["uv", "pip", "install", "-q", "gunicorn==25.0.3"],
-            cwd=self.home,
-            env={**env, "VIRTUAL_ENV": str(self.venv)},
-        )
-        for name in ("wsgi.py", "gunicorn.conf.py"):
-            shutil.copy(REPO / name, self.home / name)
-
-    def empty_redis(self):
-        """Start without the jobs of an earlier run.
-
-        FlexMeasures answers a repeated schedule request with the job it already has in Redis,
-        and each run's new database hands out the same sensor IDs.
-        """
-        host = self.env["FLEXMEASURES_REDIS_URL"]
-        assert host in ("127.0.0.1", "localhost"), f"refusing to empty Redis on {host}"
-        redis.Redis(
-            host,
-            int(self.env["FLEXMEASURES_REDIS_PORT"]),
-            int(self.env["FLEXMEASURES_REDIS_DB_NR"]),
-            self.env["FLEXMEASURES_REDIS_PASSWORD"],
-        ).flushdb()
-
-    def sql(self, uri, statement):
-        connection = psycopg2.connect(uri)
-        connection.autocommit = True
-        try:
-            connection.cursor().execute(statement)
-        finally:
-            connection.close()
-
-    def cli(self, *args, **kwargs):
-        return run(
-            [f"{self.venv}/bin/flexmeasures", *args],
-            cwd=self.home,
-            env=self.env,
-            **kwargs,
-        )
-
-    def start(self, name, *cmd):
-        log = open(self.home / f"{name}.log", "w")
-        self.processes.append(
-            subprocess.Popen(
-                cmd, cwd=self.home, env=self.env, stdout=log, stderr=subprocess.STDOUT
-            )
-        )
-
-    def logs(self):
-        return "\n".join(
-            f"--- {f.name}\n{f.read_text()[-3000:]}" for f in self.home.glob("*.log")
-        )
-
-    def request(self, method, path, token=None, body=None):
-        """Return the status code and the parsed JSON of the response."""
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}{path}",
-            method=method,
-            data=None if body is None else json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        if token:
-            request.add_header("Authorization", token)
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:
-                return response.status, json.loads(response.read() or "null")
-        except urllib.error.HTTPError as error:
-            text = error.read().decode()
-            try:
-                return error.code, json.loads(text)
-            except ValueError:
-                return error.code, text
-
-    def wait_for(self, what, check, timeout=60):
-        deadline = time.monotonic() + timeout
-        last = None
-        while time.monotonic() < deadline:
-            try:
-                done, last = check()
-            except OSError as error:
-                done, last = False, error
-            if done:
-                return last
-            time.sleep(0.3)
-        raise AssertionError(
-            f"{what}: not within {timeout} s. Last: {last}\n{self.logs()}"
-        )
-
-    def token(self, credentials):
-        email, password = credentials
-        status, body = self.request(
-            "POST", "/api/requestAuthToken", body={"email": email, "password": password}
-        )
-        assert status == 200, body
-        return body["auth_token"]
+from tests.e2e.stack import OUTSIDER, OWNER, Stack
 
 
 @pytest.fixture(scope="module")
@@ -175,46 +13,15 @@ def stack(tmp_path_factory):
     s = Stack(tmp_path_factory.mktemp("fm-host"))
     s.install()
     s.empty_redis()
-    s.sql(s.admin_uri, f"CREATE DATABASE {s.db_name}")
+    s.create_database()
     try:
-        s.sql(
-            s.env["SQLALCHEMY_DATABASE_URI"],
-            (REPO / "ci/load-psql-extensions.sql").read_text(),
-        )
         s.cli("db", "upgrade")
-        toy = s.cli("add", "toy-account", "--kind", "battery", "--shell-vars")
-        s.ids = {
-            key: int(value)
-            for key, value in (
-                line.split("=")
-                for line in toy.splitlines()
-                if line.startswith("FM_TOY_")
-            )
-        }
-        gunicorn = f"--bind 127.0.0.1:{s.port} --workers 2 --threads 4 --preload --config gunicorn.conf.py"
-        s.start(
-            "server", f"{s.venv}/bin/gunicorn", *gunicorn.split(), "wsgi:application"
-        )
-        s.start(
-            "worker",
-            f"{s.venv}/bin/flexmeasures",
-            *"jobs run-worker --name e2e --queue scheduling|ingestion".split(),
-        )
-        s.wait_for(
-            "the server answers",
-            lambda: (lambda r: (r[0] == 200, r))(s.request("GET", "/api/ops/ping")),
-        )
+        s.add_toy_account()
+        s.serve()
         yield s
     finally:
-        for process in s.processes:
-            process.terminate()
-        for process in s.processes:
-            try:
-                process.wait(20)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        s.sql(s.admin_uri, f"DROP DATABASE IF EXISTS {s.db_name} WITH (FORCE)")
+        s.stop()
+        s.drop_database()
 
 
 def test_new_host_migrates_and_serves(stack):
