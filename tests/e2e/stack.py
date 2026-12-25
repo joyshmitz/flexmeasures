@@ -13,6 +13,7 @@ Settings, all required (the tests fail without them, rather than skip themselves
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -196,6 +197,14 @@ class Stack:
 
     def drop_database(self):
         self.sql(self.admin_uri, f"DROP DATABASE IF EXISTS {self.db_name} WITH (FORCE)")
+
+    def assert_migrated(self):
+        """Check that the database is at the latest migration, by revision ID, as the output also holds log lines."""
+        latest, current = (
+            re.findall(r"^[0-9a-f]{12}\b", self.cli("db", command), re.M)
+            for command in ("heads", "current")
+        )
+        assert len(latest) == 1 and current == latest, (latest, current)
 
     def add_toy_account(self):
         toy = self.cli("add", "toy-account", "--kind", "battery", "--shell-vars")

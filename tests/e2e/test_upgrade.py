@@ -1,6 +1,8 @@
 """An upgrade of a host that is in use. See stack.py for what runs, and for the settings needed."""
 
 import json
+import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -61,6 +63,11 @@ def test_upgrade_keeps_a_used_host_working(host):
     battery = host.ids["FM_TOY_BATTERY_SENSOR_ID"]
     building_asset = host.ids["FM_TOY_BUILDING_ASSET_ID"]
     battery_asset = host.ids["FM_TOY_BATTERY_ASSET_ID"]
+    # The automation computes the day after the one it runs on, so the test cannot run across midnight (UTC).
+    now = datetime.now(timezone.utc)
+    midnight = now.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+    if midnight - now < timedelta(minutes=5):
+        time.sleep((midnight - now).total_seconds() + 1)
     start = datetime.now(timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0
     ) + timedelta(days=1)
@@ -147,12 +154,20 @@ def test_upgrade_keeps_a_used_host_working(host):
             ),
         ]
 
-    report = [
-        *("add", "report", *reporter, *parameters(costs)),
-        *("--start", start.isoformat()),
-        *("--end", (start + timedelta(days=1)).isoformat()),
-    ]
-    host.cli(*report)
+    def report(output):
+        host.cli(
+            *("add", "report", *reporter, *parameters(output)),
+            *("--start", start.isoformat()),
+            *("--end", (start + timedelta(days=1)).isoformat()),
+        )
+
+    def reporter_sources():
+        """The IDs of the data sources that the reporter records under."""
+        return re.findall(
+            r"^ *(\d+) .*ProfitOrLossReporter", host.cli("show", "data-sources"), re.M
+        )
+
+    report(costs)
     host.cli(
         *("add", "automation", "--asset", str(building_asset)),
         *("--name", "costs of tomorrow", "--type", "reporting"),
@@ -186,11 +201,14 @@ def test_upgrade_keeps_a_used_host_working(host):
     assert None not in before["schedule"] and None not in before["costs"]
     assert [a["name"] for a in before["automations"]] == ["costs of tomorrow"]
 
+    source = reporter_sources()
+    assert len(source) == 1, source
+
     # Upgrade, as documented: stop, install the new version, migrate, start.
     host.stop()
     host.install()
     host.cli("db", "upgrade")
-    assert host.cli("db", "heads").split()[0] in host.cli("db", "current")
+    host.assert_migrated()
     host.serve()
 
     token = host.token(OWNER)
@@ -201,10 +219,10 @@ def test_upgrade_keeps_a_used_host_working(host):
     call("POST", f"/assets/{building_asset}/automations/{automation}/trigger")
     computed = wait_for_values("the automation computes", automated_costs, "EUR")
     assert computed == pytest.approx(before["costs"])
-    host.cli(*report)
-    assert values(costs, "EUR") == pytest.approx(before["costs"])
-    sources = host.cli("show", "data-sources")
-    assert sources.count("ProfitOrLossReporter") == 1, sources
+    costs_after_upgrade = add_sensor("battery costs, after the upgrade", "EUR")
+    report(costs_after_upgrade)
+    assert values(costs_after_upgrade, "EUR") == pytest.approx(before["costs"])
+    assert reporter_sources() == source
 
     # Expensive hours have moved, and the new version schedules the battery around them.
     # The server would answer a repeated request with the job it already did, so ask for a new one.

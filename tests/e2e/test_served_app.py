@@ -33,8 +33,7 @@ def test_new_host_migrates_and_serves(stack):
         ),
     )
     assert body["database_sql"] and body["database_redis"], body
-    heads = stack.cli("db", "heads").split()[0]
-    assert heads in stack.cli("db", "current")
+    stack.assert_migrated()
     assert stack.token(OWNER)
 
 
