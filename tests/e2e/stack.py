@@ -136,6 +136,19 @@ class Stack:
             **kwargs,
         )
 
+    def cli_without_redis(self, *args):
+        """Run a command that cannot reach Redis, and return its output, also when it fails."""
+        done = subprocess.run(
+            [f"{self.venv}/bin/flexmeasures", *args],
+            cwd=self.home,
+            # Nothing listens on this port.
+            env={**self.env, "FLEXMEASURES_REDIS_PORT": "1"},
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        return done.stdout + done.stderr
+
     def start(self, name, *cmd):
         """Start a process, which logs to a file of its own per installed version, so that an upgrade keeps the logs of the release."""
         log_file = self.home / f"{name}-{self.venv.name}.log"

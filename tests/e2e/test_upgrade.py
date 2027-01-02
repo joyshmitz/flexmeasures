@@ -140,6 +140,7 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     price = add_sensor("day-ahead prices of our supplier", "EUR/kWh")
     costs = add_sensor("battery costs", "EUR")
     automated_costs = add_sensor("battery costs, by automation", "EUR")
+    missed_costs = add_sensor("battery costs, by an automation without Redis", "EUR")
     call(
         "POST",
         f"/sensors/{price}/data",
@@ -201,19 +202,52 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
 
     report(costs)
 
-    # Let the automation run by its recurrence, as only that leaves a record of the run in v1.1, and change the recurrence afterwards.
+    # Let each automation run by its recurrence, as only that leaves a record of the run in v1.1, and change the recurrence afterwards.
     # The API only lets admins have an automation run each minute, so add it with the CLI.
-    host.cli(
-        *("add", "automation", "--asset", str(building_asset)),
-        *("--name", "costs of tomorrow", "--type", "reporting"),
-        *("--cron", "* * * * *", "--timezone", "UTC"),
-        *("--start-offset", "1D,DB", "--duration", "P1D"),
-        *("--reporter", reporter, "--config", write("config.json", config)),
-        *("--parameters", write("parameters.json", parameters(automated_costs))),
-    )
+    def add_automation(name, output):
+        """Add an automation of the report that runs each minute, and return its path in the API."""
+        host.cli(
+            *("add", "automation", "--asset", str(building_asset)),
+            *("--name", name, "--type", "reporting"),
+            *("--cron", "* * * * *", "--timezone", "UTC"),
+            *("--start-offset", "1D,DB", "--duration", "P1D"),
+            *("--reporter", reporter, "--config", write("config.json", config)),
+            *("--parameters", write("parameters.json", parameters(output))),
+        )
+        path = f"/assets/{building_asset}/automations"
+        [added] = [a for a in call("GET", path)["automations"] if a["name"] == name]
+        return f"{path}/{added['id']}"
 
-    [automation] = call("GET", f"/assets/{building_asset}/automations")["automations"]
-    automation_path = f"/assets/{building_asset}/automations/{automation['id']}"
+    def only_run(path):
+        """The one run of an automation, with what came of the latest attempt to queue its jobs."""
+        [run] = call("GET", path)["run-stats"]["recent-runs"]
+        found = {
+            key: run[key]
+            for key in (
+                *("id", "scheduled-at", "dispatch-state", "execution-state"),
+                *("queued-job-count", "last-error", "revision"),
+            )
+        }
+        attempt = run["latest-attempt"]
+        found["attempt"] = {key: attempt[key] for key in ("attempt-no", "error")}
+        return found
+
+    # Redis is down when the first automation is due, so its run fails before its job is queued.
+    missed_path = add_automation("costs of tomorrow, missed", missed_costs)
+
+    def run_due_automations_without_redis():
+        output = host.cli_without_redis("jobs", "run-automations")
+        return "failed while dispatching attempt 1" in output, output
+
+    host.wait_for(
+        "the automation is due while Redis is down",
+        run_due_automations_without_redis,
+        timeout=90,
+    )
+    # The test does not run across midnight, so this automation is not due again.
+    call("PATCH", missed_path, {"cron": "0 0 * * *"})
+
+    automation_path = add_automation("costs of tomorrow", automated_costs)
 
     def run_due_automations():
         output = host.cli("jobs", "run-automations")
@@ -293,8 +327,6 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     def kept():
         """What the owner can read, and has to find unchanged after the upgrade."""
         details = call("GET", automation_path)
-        runs = details["run-stats"]
-        run = runs["latest-run"]
         organisation = call("GET", f"/accounts/{account}")
         found = {
             "prices": values(price, "EUR/kWh"),
@@ -313,14 +345,8 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
                 )
             },
             "cursor of the automation": in_utc(details["cursor"]),
-            "number of runs": runs["total"],
-            "run": {
-                key: run[key]
-                for key in (
-                    *("id", "scheduled-at", "dispatch-state", "execution-state"),
-                    *("queued-job-count", "last-error", "revision"),
-                )
-            },
+            "run": only_run(automation_path),
+            "missed run": only_run(missed_path),
             "users": {
                 u["email"]: (u["id"], u["active"], u["flexmeasures_roles"])
                 for u in call("GET", f"/users?account_id={account}")
@@ -345,7 +371,10 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     assert None not in before["schedule"] and None not in before["costs"]
     assert before["automated costs"] == pytest.approx(before["costs"])
     assert before["automation"]["cron"] == "15 2 * * *"
-    assert before["number of runs"] == 1
+    missed_run = before["missed run"]
+    assert missed_run["dispatch-state"] == "failed"
+    assert missed_run["queued-job-count"] == 0
+    assert missed_run["last-error"]["type"] == "ConnectionError"
     for what, text in (
         ("log of the organisation", "Organisation updated"),
         ("log of the user", "Active status changed"),
@@ -381,6 +410,21 @@ def test_upgrade_keeps_a_used_host_working(host):  # noqa: C901
     ]
     assert not changed, "The upgrade changed\n" + "\n".join(changed)
     check_graphs_get_annotations()
+
+    # The run that failed to be queued may be days old by now, so the new version leaves it as it is.
+    # For a while after a failed attempt no version tries again, which would hide that this one does, so wait for that to be over.
+    # The runner goes by the start of the current minute.
+    host.wait_for(
+        "the failed run may be tried again",
+        lambda: (lambda rows: (rows == [(True,)], rows))(
+            in_database(
+                f"SELECT claim_expires_at <= date_trunc('minute', now()) FROM automation_run WHERE id = {missed_run['id']}"
+            )
+        ),
+        timeout=150,
+    )
+    output = host.cli("jobs", "run-automations")
+    assert only_run(missed_path) == missed_run, output
 
     # The same report still computes the same, and is recorded under the source it already had.
     costs_after_upgrade = add_sensor("battery costs, after the upgrade", "EUR")

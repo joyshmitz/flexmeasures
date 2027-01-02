@@ -33,7 +33,9 @@ Upgrade
 This workflow checks that ``flexmeasures db upgrade`` works on a database that is in use, as a migration can work on an empty database and still fail on, or damage, existing data.
 
 It installs a released version from PyPI, and uses it to fill a database: with prices, a schedule, reports, an automation that ran, users, annotations and audit logs.
+One more automation is due while Redis cannot be reached, so the database also holds a run whose job was never queued.
 Then it installs the code under test, upgrades that database, and checks that all of this reads back unchanged and that FlexMeasures goes on computing with it.
+It also checks that the new version does not queue the job of that failed run after all.
 
 The releases to upgrade from are listed in ``tests/e2e/test_upgrade.py``, and updating them is a step of the :ref:`release process <release_process>`.
 The test needs a PostgreSQL and a Redis server of its own, so ``uv run poe test`` leaves it out; ``tests/e2e/stack.py`` lists the settings to run it with.
